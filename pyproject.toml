@@ -7,7 +7,7 @@ name = "kittytgp"
 dynamic = ["version"]
 description = "Tiny kitty graphics protocol PNG renderer using Unicode placeholders"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [ {name = "Jeremy Howard"} ]
 keywords = ["kitty", "terminal", "graphics", "tmux", "png"]
@@ -27,6 +27,7 @@ dependencies = [
 
 [project.urls]
 Source = "https://github.com/answerdotai/kittytgp"
+Documentation = "https://answerdotai.github.io/kittytgp/"
 
 [project.scripts]
 kittytgp = "kittytgp.__main__:main"
