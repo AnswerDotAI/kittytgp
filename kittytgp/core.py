@@ -1,3 +1,19 @@
+"""Render PNG images over the kitty graphics protocol using `U+10EEEE` Unicode placeholders.
+
+Unicode placeholder text moves with terminal scrollback and works inside tmux (when `allow-passthrough` is enabled). Call `render_png` to write directly to a binary stream, `build_render_bytes` to assemble the complete byte payload, or `render_parts` to get transmission escape sequences and placeholder text separately.
+
+```python
+w, h = png_size('plot.png')
+cols, rows = fit_grid(w, h, max_cols=40)
+transmit, placeholder = render_parts('plot.png', cols=cols, rows=rows)
+```
+
+Invalid PNG data, non-positive sizes or chunk sizes, invalid `passthrough` modes, or out-of-range image IDs raise `ValueError`; failing to detect terminal cell dimensions raises `RuntimeError`.
+"""
+# - order: 1
+# - title: API Reference
+
+from __future__ import annotations
 import argparse
 import base64
 import math
@@ -19,17 +35,148 @@ except ImportError:  # pragma: no cover
     fcntl = None
     termios = None
 
+__all__ = [
+    "render_png", "build_render_bytes", "render_parts",
+    "png_size", "fit_grid", "get_terminal_geometry", "TerminalGeometry",
+    "kitty_probe", "kitty_supported", "kitty_env_hint", "normalize_image_id",
+]
+
 PLACEHOLDER = "\U0010EEEE"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DEFAULT_CHUNK_SIZE = 4096
 
 
+"""## Rendering
+
+Call `render_png` to write directly to stdout (or another binary stream), `build_render_bytes` to assemble the complete byte payload, or `render_parts` when your application writes the transmission escape sequence and placeholder text separately.
+"""
+
+def render_png(
+    png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
+    *,
+    cols: int | None = None,             # Target width in terminal cells (inferred from terminal geometry if omitted)
+    rows: int | None = None,             # Target height in terminal cells (inferred from terminal geometry if omitted)
+    image_id: int | None = None,         # 24-bit kitty image ID (random when `None`)
+    passthrough: str = "auto",           # Wrap APC escapes for tmux (`'auto'`, `'none'`, or `'tmux'`)
+    cell_width_px: int | None = None,    # Manual terminal cell width in pixels
+    cell_height_px: int | None = None,   # Manual terminal cell height in pixels
+    chunk_size: int = DEFAULT_CHUNK_SIZE,# Base64 bytes per graphics transmit chunk
+    newline: bool = True,                # Append a trailing newline after the placeholder grid?
+    out: BinaryIO | None = None,         # Destination binary stream (defaults to `sys.stdout.buffer`)
+) -> int:                                # 24-bit kitty image ID written to `out`
+    "Render `png` to `out` (default `sys.stdout.buffer`) as kitty transmit escapes followed by Unicode placeholders."
+    image_id = normalize_image_id(image_id)
+    payload = build_render_bytes(
+        png,
+        cols=cols,
+        rows=rows,
+        image_id=image_id,
+        passthrough=passthrough,
+        cell_width_px=cell_width_px,
+        cell_height_px=cell_height_px,
+        chunk_size=chunk_size,
+        newline=newline,
+        out=out,
+    )
+    stream = out or sys.stdout.buffer
+    stream.write(payload)
+    stream.flush()
+    return image_id
+def build_render_bytes(
+    png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
+    *,
+    cols: int | None = None,             # Target width in terminal cells (inferred from terminal geometry if omitted)
+    rows: int | None = None,             # Target height in terminal cells (inferred from terminal geometry if omitted)
+    image_id: int | None = None,         # 24-bit kitty image ID (random when `None`)
+    passthrough: str = "auto",           # Wrap APC escapes for tmux (`'auto'`, `'none'`, or `'tmux'`)
+    cell_width_px: int | None = None,    # Manual terminal cell width in pixels
+    cell_height_px: int | None = None,   # Manual terminal cell height in pixels
+    chunk_size: int = DEFAULT_CHUNK_SIZE,# Base64 bytes per graphics transmit chunk
+    newline: bool = True,                # Append a trailing newline after the placeholder grid?
+    out: BinaryIO | None = None,         # Binary stream whose fd is queried when `cols` or `rows` is omitted
+) -> bytes:                              # Complete kitty transmit + UTF-8 placeholder byte payload
+    "Build the full byte payload (transmit escape sequences plus UTF-8 placeholder grid) for `png`."
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    png_data, image_width_px, image_height_px = _read_png(png)
+    image_id = normalize_image_id(image_id)
+    passthrough = _resolve_passthrough(passthrough)
+
+    if cols is None or rows is None:
+        stream = out or sys.stdout.buffer
+        geometry = get_terminal_geometry(
+            stream.fileno(),
+            cell_width_px=cell_width_px,
+            cell_height_px=cell_height_px,
+        )
+        cols, rows = _fit_cells(
+            image_width_px,
+            image_height_px,
+            geometry,
+            cols=cols,
+            rows=rows,
+            newline=newline,
+        )
+
+    pieces = _iter_transmit_chunks(
+        png_data,
+        cols=cols,
+        rows=rows,
+        image_id=image_id,
+        chunk_size=chunk_size,
+        passthrough=passthrough,
+    )
+    pieces.append(_placeholder_grid(cols, rows, image_id).encode("utf-8"))
+    if newline:
+        pieces.append(b"\n")
+    return b"".join(pieces)
+def render_parts(
+    png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
+    *,
+    cols: int | None = None,             # Target width in terminal cells (inferred if omitted)
+    rows: int | None = None,             # Target height in terminal cells (inferred if omitted)
+    image_id: int | None = None,         # 24-bit kitty image ID (random when `None`)
+    passthrough: str = "auto",           # Wrap APC escapes for tmux (`'auto'`, `'none'`, or `'tmux'`)
+    cell_width_px: int | None = None,    # Manual terminal cell width in pixels
+    cell_height_px: int | None = None,   # Manual terminal cell height in pixels
+    chunk_size: int = DEFAULT_CHUNK_SIZE,# Base64 bytes per graphics transmit chunk
+    fileno: int | None = None,           # File descriptor queried for terminal geometry when `cols` or `rows` is omitted
+) -> tuple[bytes, str]:                  # `(transmit_bytes, placeholder_grid_text)`
+    """Return the kitty transmit bytes and the placeholder-grid text separately.
+
+    Useful for apps that route control bytes and printable text separately. With explicit `cols` and `rows` no terminal is consulted, so this works fully headless (`fit_grid` computes `cols` and `rows` from a column budget).
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    png_data, image_width_px, image_height_px = _read_png(png)
+    image_id = normalize_image_id(image_id)
+    passthrough = _resolve_passthrough(passthrough)
+    if cols is None or rows is None:
+        geometry = get_terminal_geometry(
+            sys.stdout.buffer.fileno() if fileno is None else fileno,
+            cell_width_px=cell_width_px,
+            cell_height_px=cell_height_px,
+        )
+        cols, rows = _fit_cells(image_width_px, image_height_px, geometry, cols=cols, rows=rows, newline=False)
+    pieces = _iter_transmit_chunks(
+        png_data, cols=cols, rows=rows, image_id=image_id, chunk_size=chunk_size, passthrough=passthrough)
+    return b"".join(pieces), _placeholder_grid(cols, rows, image_id)
+
+
+"""## Sizing and geometry
+
+`png_size` reads dimensions directly from the PNG header. `fit_grid` computes the largest placeholder grid that fits a column and row budget without consulting a terminal, while `get_terminal_geometry` queries the live TTY or tmux pane for cell dimensions.
+"""
+
+
 @dataclass(frozen=True)
 class TerminalGeometry:
-    cols: int
-    rows: int
-    cell_width_px: int
-    cell_height_px: int
+    "Terminal grid and character cell dimensions in pixels."
+    cols: int           # Terminal width in columns
+    rows: int           # Terminal height in rows
+    cell_width_px: int  # Character cell width in pixels
+    cell_height_px: int # Character cell height in pixels
 
 
 def _load_diacritics() -> tuple[str, ...]:
@@ -71,8 +218,10 @@ def _read_png(path_or_bytes: str | os.PathLike[str] | bytes) -> tuple[bytes, int
     return data, width, height
 
 
-def png_size(png: str | os.PathLike[str] | bytes) -> tuple[int, int]:
-    "Width and height in pixels of `png`, given as bytes or a path."
+def png_size(
+    png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
+) -> tuple[int, int]:                    # `(width_px, height_px)` read from the PNG IHDR header
+    "Return `(width, height)` in pixels read directly from the PNG header."
     _, width, height = _read_png(png)
     return width, height
 
@@ -141,11 +290,12 @@ def _geometry_from_fileno(
 
 
 def get_terminal_geometry(
-    fileno: int,
+    fileno: int,                      # TTY file descriptor to query via `TIOCGWINSZ`
     *,
-    cell_width_px: int | None = None,
-    cell_height_px: int | None = None,
-) -> TerminalGeometry:
+    cell_width_px: int | None = None, # Manual character cell width in pixels
+    cell_height_px: int | None = None,# Manual character cell height in pixels
+) -> TerminalGeometry:                # Detected terminal grid and pixel cell dimensions
+    "Query `fileno` (falling back to `/dev/tty` and tmux) for terminal grid and cell dimensions."
     geom = _geometry_from_fileno(fileno, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
     if geom is not None:
         return geom
@@ -174,10 +324,15 @@ def fit_grid(
     max_rows: int | None = None,  # Most rows the grid may use, or None for as many as placeholders can address
     cell_width_px: float = 1,  # Cell width, measured in image pixels
     cell_height_px: float = 2,  # Cell height, measured in image pixels
-) -> tuple[int, int]:
-    """Columns and rows of the largest placeholder grid for a `width_px` by `height_px` image within the budget.
+) -> tuple[int, int]:            # `(cols, rows)` placeholder grid dimensions
+    """Return `(cols, rows)` of the largest placeholder grid for a `width_px` by `height_px` image within the budget.
 
-    The grid keeps the image's aspect ratio and never shows the image larger than its own pixels. The default cell size, 1 by 2 image pixels, is for callers that do not know their terminal's cell size. It gives a small image at most one column per pixel of its width. Pass a terminal's real cell size to show images at their true size. No terminal is consulted."""
+    Preserves the image's aspect ratio without scaling past native pixel size. The default 1-by-2 cell size suits callers without terminal cell dimensions; pass the terminal's real cell size for true-size rendering. No terminal is consulted.
+
+    ```{python}
+    assert fit_grid(200, 100, max_cols=40) == (40, 10)
+    ```
+    """
     if max_rows is None:
         max_rows = len(DIACRITICS)
     if min(width_px, height_px, max_cols, max_rows, cell_width_px, cell_height_px) <= 0:
@@ -298,61 +453,35 @@ def _placeholder_grid(cols: int, rows: int, image_id: int) -> str:
     return prefix + "\n".join(lines) + "\x1b[39m"
 
 
-def normalize_image_id(image_id: int | None) -> int:
-    if image_id is None:
-        return secrets.randbelow((1 << 24) - 1) + 1
-    image_id &= 0xFFFFFFFF
-    if image_id == 0:
-        raise ValueError("image_id must be non-zero")
-    if image_id >= (1 << 24):
-        raise ValueError("image_id must fit in 24 bits for this minimal renderer")
-    return image_id
 
 
-def render_parts(
-    png: str | os.PathLike[str] | bytes,
-    *,
-    cols: int | None = None,
-    rows: int | None = None,
-    image_id: int | None = None,
-    passthrough: str = "auto",
-    cell_width_px: int | None = None,
-    cell_height_px: int | None = None,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    fileno: int | None = None,
-) -> tuple[bytes, str]:
-    """The kitty transmit bytes and the placeholder-grid text, separately.
-
-    For apps that route control bytes and printable text differently (e.g. a compositor that writes the transmit raw but treats the placeholder grid as ordinary repaintable text). With explicit ``cols`` and ``rows`` no terminal is consulted, so this also works fully headless. `fit_grid` chooses ``cols`` and ``rows`` from a column budget."""
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
-    png_data, image_width_px, image_height_px = _read_png(png)
-    image_id = normalize_image_id(image_id)
-    passthrough = _resolve_passthrough(passthrough)
-    if cols is None or rows is None:
-        geometry = get_terminal_geometry(
-            sys.stdout.buffer.fileno() if fileno is None else fileno,
-            cell_width_px=cell_width_px,
-            cell_height_px=cell_height_px,
-        )
-        cols, rows = _fit_cells(image_width_px, image_height_px, geometry, cols=cols, rows=rows, newline=False)
-    pieces = _iter_transmit_chunks(
-        png_data, cols=cols, rows=rows, image_id=image_id, chunk_size=chunk_size, passthrough=passthrough)
-    return b"".join(pieces), _placeholder_grid(cols, rows, image_id)
 
 
 KITTY_PROBE_ID = 4242
 
 
-def kitty_probe(passthrough: str = "auto") -> bytes:
-    """Bytes probing kitty-graphics support: a tiny ``a=q`` query (answered only by supporting terminals) followed by DA1 (answered by every terminal, fencing the probe: once the DA1 reply arrives, a silent query means no support)."""
+"""## Probing terminal support
+
+Send `kitty_probe` followed by a DA1 query to test whether a terminal supports kitty graphics, then pass the collected response to `kitty_supported`. When replies cannot reach your process (such as inside tmux), fall back to `kitty_env_hint`.
+"""
+
+
+def kitty_probe(
+    passthrough: str = "auto", # Wrap APC query for tmux (`'auto'`, `'none'`, or `'tmux'`)
+) -> bytes:                    # Escape bytes combining a 1x1 `a=q` graphics query with a fencing DA1 query
+    """Return escape bytes probing kitty-graphics support, fenced by a DA1 query.
+
+    Supporting terminals answer the `a=q` query before answering DA1; once the DA1 reply arrives without a graphics reply, the terminal lacks kitty-graphics support.
+    """
     passthrough = _resolve_passthrough(passthrough)
     q = _graphics_apc(f"i={KITTY_PROBE_ID},s=1,v=1,a=q,t=d,f=24", b"AAAA", passthrough=passthrough)
     return q + b"\x1b[c"
 
 
-def kitty_supported(response: bytes) -> bool:
-    "True when `response` (bytes read after `kitty_probe` until the DA1 reply) contains the graphics reply."
+def kitty_supported(
+    response: bytes, # Raw bytes read from the terminal after sending `kitty_probe` until the DA1 reply
+) -> bool:           # `True` when `response` contains the kitty graphics reply
+    "Return `True` when `response` contains the kitty graphics reply to `kitty_probe`."
     return f"\x1b_Gi={KITTY_PROBE_ID}".encode("ascii") in response
 
 
@@ -367,8 +496,13 @@ def _tmux_client_term(env) -> str:
         return ""
 
 
-def kitty_env_hint(env=None) -> bool:
-    """Environment evidence of kitty-graphics support, for where probe replies cannot arrive (tmux does not route terminal responses to panes). Checks terminal id vars (KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR survive into tmux panes), TERM/TERM_PROGRAM (though tmux overwrites both), and finally asks tmux what its attached client is."""
+def kitty_env_hint(
+    env: dict[str, str] | None = None, # Environment mapping to inspect (defaults to `os.environ`)
+) -> bool:                             # `True` when environment variables or attached tmux client indicate kitty graphics
+    """Check environment evidence of kitty-graphics support for cases where probe replies cannot arrive (such as inside tmux).
+
+    Checks terminal ID variables (`KITTY_WINDOW_ID`, `GHOSTTY_RESOURCES_DIR`), `TERM` and `TERM_PROGRAM`, and finally queries tmux for the attached client terminal name.
+    """
     if env is None: env = os.environ
     term, prog = env.get("TERM", ""), env.get("TERM_PROGRAM", "").lower()
     if (env.get("KITTY_WINDOW_ID") or env.get("GHOSTTY_RESOURCES_DIR")
@@ -377,85 +511,20 @@ def kitty_env_hint(env=None) -> bool:
     return "kitty" in client or "ghostty" in client
 
 
-def build_render_bytes(
-    png: str | os.PathLike[str] | bytes,
-    *,
-    cols: int | None = None,
-    rows: int | None = None,
-    image_id: int | None = None,
-    passthrough: str = "auto",
-    cell_width_px: int | None = None,
-    cell_height_px: int | None = None,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    newline: bool = True,
-    out: BinaryIO | None = None,
-) -> bytes:
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
-
-    png_data, image_width_px, image_height_px = _read_png(png)
-    image_id = normalize_image_id(image_id)
-    passthrough = _resolve_passthrough(passthrough)
-
-    if cols is None or rows is None:
-        stream = out or sys.stdout.buffer
-        geometry = get_terminal_geometry(
-            stream.fileno(),
-            cell_width_px=cell_width_px,
-            cell_height_px=cell_height_px,
-        )
-        cols, rows = _fit_cells(
-            image_width_px,
-            image_height_px,
-            geometry,
-            cols=cols,
-            rows=rows,
-            newline=newline,
-        )
-
-    pieces = _iter_transmit_chunks(
-        png_data,
-        cols=cols,
-        rows=rows,
-        image_id=image_id,
-        chunk_size=chunk_size,
-        passthrough=passthrough,
-    )
-    pieces.append(_placeholder_grid(cols, rows, image_id).encode("utf-8"))
-    if newline:
-        pieces.append(b"\n")
-    return b"".join(pieces)
+"""## Helpers"""
 
 
-def render_png(
-    png: str | os.PathLike[str] | bytes,
-    *,
-    cols: int | None = None,
-    rows: int | None = None,
-    image_id: int | None = None,
-    passthrough: str = "auto",
-    cell_width_px: int | None = None,
-    cell_height_px: int | None = None,
-    chunk_size: int = DEFAULT_CHUNK_SIZE,
-    newline: bool = True,
-    out: BinaryIO | None = None,
-) -> int:
-    image_id = normalize_image_id(image_id)
-    payload = build_render_bytes(
-        png,
-        cols=cols,
-        rows=rows,
-        image_id=image_id,
-        passthrough=passthrough,
-        cell_width_px=cell_width_px,
-        cell_height_px=cell_height_px,
-        chunk_size=chunk_size,
-        newline=newline,
-        out=out,
-    )
-    stream = out or sys.stdout.buffer
-    stream.write(payload)
-    stream.flush()
+def normalize_image_id(
+    image_id: int | None, # Desired 24-bit positive image ID, or `None` to generate a random ID
+) -> int:                 # Validated non-zero 24-bit image ID
+    "Validate `image_id` as a non-zero 24-bit integer, or generate a random valid ID when `None`."
+    if image_id is None:
+        return secrets.randbelow((1 << 24) - 1) + 1
+    image_id &= 0xFFFFFFFF
+    if image_id == 0:
+        raise ValueError("image_id must be non-zero")
+    if image_id >= (1 << 24):
+        raise ValueError("image_id must fit in 24 bits for this minimal renderer")
     return image_id
 
 
@@ -473,7 +542,7 @@ def _parse_cell_size(value: str) -> tuple[int, int]:
     return width, height
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Render a PNG with kitty Unicode placeholders")
     parser.add_argument("png", help="Path to a PNG file, or - to read PNG bytes from stdin")
     parser.add_argument("--cols", type=int, help="target width in terminal cells")
@@ -496,7 +565,7 @@ def _load_cli_png(arg: str) -> bytes | str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_arg_parser()
+    parser = _build_arg_parser()
     args = parser.parse_args(argv)
     cell_width_px = cell_height_px = None
     if args.cell_size is not None:

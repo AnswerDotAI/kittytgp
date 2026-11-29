@@ -32,6 +32,8 @@ Documentation = "https://answerdotai.github.io/kittytgp/"
 [project.scripts]
 kittytgp = "kittytgp.__main__:main"
 
+[project.entry-points.nbdev]
+kittytgp = "kittytgp._modidx:d"
 [tool.setuptools]
 package-dir = {"" = "."}
 include-package-data = true
