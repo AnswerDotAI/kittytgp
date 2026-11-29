@@ -177,10 +177,7 @@ def fit_grid(
 ) -> tuple[int, int]:
     """Columns and rows of the largest placeholder grid for a `width_px` by `height_px` image within the budget.
 
-    The grid keeps the image's aspect ratio and never shows the image larger than its own pixels. The default
-    cell size, 1 by 2 image pixels, is for callers that do not know their terminal's cell size. It gives a
-    small image at most one column per pixel of its width. Pass a terminal's real cell size to show images at
-    their true size. No terminal is consulted."""
+    The grid keeps the image's aspect ratio and never shows the image larger than its own pixels. The default cell size, 1 by 2 image pixels, is for callers that do not know their terminal's cell size. It gives a small image at most one column per pixel of its width. Pass a terminal's real cell size to show images at their true size. No terminal is consulted."""
     if max_rows is None:
         max_rows = len(DIACRITICS)
     if min(width_px, height_px, max_cols, max_rows, cell_width_px, cell_height_px) <= 0:
@@ -326,11 +323,7 @@ def render_parts(
 ) -> tuple[bytes, str]:
     """The kitty transmit bytes and the placeholder-grid text, separately.
 
-    For apps that route control bytes and printable text differently (e.g. a
-    compositor that writes the transmit raw but treats the placeholder grid as
-    ordinary repaintable text). With explicit ``cols`` and ``rows`` no terminal
-    is consulted, so this also works fully headless. `fit_grid` chooses ``cols``
-    and ``rows`` from a column budget."""
+    For apps that route control bytes and printable text differently (e.g. a compositor that writes the transmit raw but treats the placeholder grid as ordinary repaintable text). With explicit ``cols`` and ``rows`` no terminal is consulted, so this also works fully headless. `fit_grid` chooses ``cols`` and ``rows`` from a column budget."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
     png_data, image_width_px, image_height_px = _read_png(png)
@@ -352,9 +345,7 @@ KITTY_PROBE_ID = 4242
 
 
 def kitty_probe(passthrough: str = "auto") -> bytes:
-    """Bytes probing kitty-graphics support: a tiny ``a=q`` query (answered only by
-    supporting terminals) followed by DA1 (answered by every terminal, fencing the
-    probe: once the DA1 reply arrives, a silent query means no support)."""
+    """Bytes probing kitty-graphics support: a tiny ``a=q`` query (answered only by supporting terminals) followed by DA1 (answered by every terminal, fencing the probe: once the DA1 reply arrives, a silent query means no support)."""
     passthrough = _resolve_passthrough(passthrough)
     q = _graphics_apc(f"i={KITTY_PROBE_ID},s=1,v=1,a=q,t=d,f=24", b"AAAA", passthrough=passthrough)
     return q + b"\x1b[c"
@@ -377,10 +368,7 @@ def _tmux_client_term(env) -> str:
 
 
 def kitty_env_hint(env=None) -> bool:
-    """Environment evidence of kitty-graphics support, for where probe replies cannot
-    arrive (tmux does not route terminal responses to panes). Checks terminal id vars
-    (KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR survive into tmux panes), TERM/TERM_PROGRAM
-    (though tmux overwrites both), and finally asks tmux what its attached client is."""
+    """Environment evidence of kitty-graphics support, for where probe replies cannot arrive (tmux does not route terminal responses to panes). Checks terminal id vars (KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR survive into tmux panes), TERM/TERM_PROGRAM (though tmux overwrites both), and finally asks tmux what its attached client is."""
     if env is None: env = os.environ
     term, prog = env.get("TERM", ""), env.get("TERM_PROGRAM", "").lower()
     if (env.get("KITTY_WINDOW_ID") or env.get("GHOSTTY_RESOURCES_DIR")
