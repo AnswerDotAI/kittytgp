@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
 __all__ = [
     "render_png", "build_render_bytes", "render_parts",
     "png_size", "fit_grid", "get_terminal_geometry", "TerminalGeometry",
-    "kitty_probe", "kitty_supported", "kitty_env_hint", "normalize_image_id",
+    "kitty_probe", "kitty_supported", "kitty_env_hint", "normalize_image_id", "PNG_SIGNATURE",
 ]
 
 PLACEHOLDER = "\U0010EEEE"
