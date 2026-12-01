@@ -17,3 +17,5 @@ d = { 'settings': { 'branch': 'main',
                                'kittytgp.core.kitty_supported': ('api/core.html#kitty_supported', 'kittytgp/core.py'),
                                'kittytgp.core.kitty_env_hint': ('api/core.html#kitty_env_hint', 'kittytgp/core.py'),
                                'kittytgp.core.normalize_image_id': ('api/core.html#normalize_image_id', 'kittytgp/core.py')}}}
+
+docs = {'API': ['kittytgp.core']}
