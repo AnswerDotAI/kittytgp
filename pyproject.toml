@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kittytgp"
-dynamic = ["version"]
 description = "Tiny kitty graphics protocol PNG renderer using Unicode placeholders"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +23,7 @@ classifiers = [
 
 dependencies = [
 ]
+version = "0.0.4"
 
 [project.urls]
 Source = "https://github.com/answerdotai/kittytgp"
@@ -37,9 +37,6 @@ kittytgp = "kittytgp._modidx:d"
 [tool.setuptools]
 package-dir = {"" = "."}
 include-package-data = true
-
-[tool.setuptools.dynamic]
-version = { attr = "kittytgp.__version__" }
 
 [tool.setuptools.package-data]
 kittytgp = ["rowcolumn_diacritics.txt"]
