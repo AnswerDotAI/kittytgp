@@ -68,5 +68,5 @@ This package intentionally stays small:
 - 24-bit image IDs encoded in truecolor foreground color
 - tmux passthrough only when needed
 
-By default it fits the image into the current terminal while preserving aspect ratio. If the terminal cannot report cell pixel size, pass `--cell-size`, `--cols`, or `--rows`.
+By default the renderer fits the image to the current terminal and preserves its aspect ratio. If the terminal cannot report cell dimensions, pass `--cell-size` or specify both `--cols` and `--rows`.
 

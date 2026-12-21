@@ -25,7 +25,14 @@ def test_probe_and_render_png(tmp_path):
     assert combined == transmit + placeholder.encode()
     wrapped = _wrap_tmux_passthrough(transmit)
     assert wrapped.startswith(b'\x1bPtmux;\x1b\x1b_G') and wrapped.endswith(b'\x1b\x1b\\\x1b\\')
-    with pytest.raises(ValueError): render_parts(PNG_1X1, cols=3, rows=2, image_id=1 << 24, passthrough='none')
+    for invalid in (1 << 24, (1 << 32) + 1):
+        with pytest.raises(ValueError): render_parts(PNG_1X1, cols=3, rows=2, image_id=invalid, passthrough='none')
+
+    split,grid = render_parts(path, cols=3, rows=2, image_id=0x123456, passthrough='none', chunk_size=64)
+    first,last = split.split(b'\x1b\\\x1b_G')
+    assert first.endswith(b'm=1;' + encoded[:64])
+    assert last == b'm=0;' + encoded[64:] + b'\x1b\\'
+    assert grid == placeholder
 
 
 def test_fit_grid():
