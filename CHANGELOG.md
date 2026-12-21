@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.4
+
+### Bug Fixes
+
+- Reject oversized image IDs ([#5](https://github.com/AnswerDotAI/kittytgp/pull/5)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.3
 
 ### New Features
