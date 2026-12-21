@@ -13,16 +13,8 @@ Invalid PNG data, non-positive sizes or chunk sizes, invalid `passthrough` modes
 # - order: 1
 # - title: API Reference
 
-from __future__ import annotations
-import argparse
-import base64
-import math
-import os
-import secrets
-import shutil
-import struct
-import subprocess
-import sys
+import argparse, base64, math, os, secrets, shutil, struct, subprocess, sys
+from operator import index
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -66,22 +58,13 @@ def render_png(
 ) -> int:                                # 24-bit kitty image ID written to `out`
     "Render `png` to `out` (default `sys.stdout.buffer`) as kitty transmit escapes followed by Unicode placeholders."
     image_id = normalize_image_id(image_id)
-    payload = build_render_bytes(
-        png,
-        cols=cols,
-        rows=rows,
-        image_id=image_id,
-        passthrough=passthrough,
-        cell_width_px=cell_width_px,
-        cell_height_px=cell_height_px,
-        chunk_size=chunk_size,
-        newline=newline,
-        out=out,
-    )
     stream = out or sys.stdout.buffer
+    payload = build_render_bytes(png, cols=cols, rows=rows, image_id=image_id, passthrough=passthrough,
+        cell_width_px=cell_width_px, cell_height_px=cell_height_px, chunk_size=chunk_size, newline=newline, out=stream)
     stream.write(payload)
     stream.flush()
     return image_id
+
 def build_render_bytes(
     png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
     *,
@@ -96,41 +79,9 @@ def build_render_bytes(
     out: BinaryIO | None = None,         # Binary stream whose fd is queried when `cols` or `rows` is omitted
 ) -> bytes:                              # Complete kitty transmit + UTF-8 placeholder byte payload
     "Build the full byte payload (transmit escape sequences plus UTF-8 placeholder grid) for `png`."
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
+    transmit,grid = _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, out, newline)
+    return transmit + (grid + ("\n" if newline else "")).encode()
 
-    png_data, image_width_px, image_height_px = _read_png(png)
-    image_id = normalize_image_id(image_id)
-    passthrough = _resolve_passthrough(passthrough)
-
-    if cols is None or rows is None:
-        stream = out or sys.stdout.buffer
-        geometry = get_terminal_geometry(
-            stream.fileno(),
-            cell_width_px=cell_width_px,
-            cell_height_px=cell_height_px,
-        )
-        cols, rows = _fit_cells(
-            image_width_px,
-            image_height_px,
-            geometry,
-            cols=cols,
-            rows=rows,
-            newline=newline,
-        )
-
-    pieces = _iter_transmit_chunks(
-        png_data,
-        cols=cols,
-        rows=rows,
-        image_id=image_id,
-        chunk_size=chunk_size,
-        passthrough=passthrough,
-    )
-    pieces.append(_placeholder_grid(cols, rows, image_id).encode("utf-8"))
-    if newline:
-        pieces.append(b"\n")
-    return b"".join(pieces)
 def render_parts(
     png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
     *,
@@ -147,21 +98,21 @@ def render_parts(
 
     Useful for apps that route control bytes and printable text separately. With explicit `cols` and `rows` no terminal is consulted, so this works fully headless (`fit_grid` computes `cols` and `rows` from a column budget).
     """
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
-    png_data, image_width_px, image_height_px = _read_png(png)
+    return _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, fileno)
+
+
+def _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, target, newline=False):
+    if chunk_size <= 0: raise ValueError("chunk_size must be positive")
+    data = png if isinstance(png, bytes) else Path(png).read_bytes()
+    width,height = png_size(data)
     image_id = normalize_image_id(image_id)
     passthrough = _resolve_passthrough(passthrough)
     if cols is None or rows is None:
-        geometry = get_terminal_geometry(
-            sys.stdout.buffer.fileno() if fileno is None else fileno,
-            cell_width_px=cell_width_px,
-            cell_height_px=cell_height_px,
-        )
-        cols, rows = _fit_cells(image_width_px, image_height_px, geometry, cols=cols, rows=rows, newline=False)
-    pieces = _iter_transmit_chunks(
-        png_data, cols=cols, rows=rows, image_id=image_id, chunk_size=chunk_size, passthrough=passthrough)
-    return b"".join(pieces), _placeholder_grid(cols, rows, image_id)
+        fileno = target if isinstance(target, int) else (target or sys.stdout.buffer).fileno()
+        geom = get_terminal_geometry(fileno, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
+        cols,rows = _fit_cells(width, height, geom, cols, rows, newline)
+    grid = _placeholder_grid(cols, rows, image_id)
+    return _transmit(data, cols, rows, image_id, chunk_size, passthrough), grid
 
 
 """## Sizing and geometry
@@ -181,112 +132,49 @@ class TerminalGeometry:
 
 def _load_diacritics() -> tuple[str, ...]:
     text = resources.files("kittytgp").joinpath("rowcolumn_diacritics.txt").read_text(encoding="utf-8")
-    out: list[str] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        out.append(chr(int(line.split(";", 1)[0], 16)))
-    if not out:
-        raise RuntimeError("Could not load kitty row/column diacritics")
-    return tuple(out)
+    lines = map(str.strip, text.splitlines())
+    out = tuple(chr(int(s.partition(';')[0], 16)) for s in lines if s and not s.startswith('#'))
+    if not out: raise RuntimeError("Could not load kitty row/column diacritics")
+    return out
 
 
 DIACRITICS = _load_diacritics()
-
-
-def _parse_png_size(data: bytes) -> tuple[int, int]:
-    if not data.startswith(PNG_SIGNATURE):
-        raise ValueError("input is not a PNG file")
-    if len(data) < 24:
-        raise ValueError("PNG is too short")
-    ihdr_len = struct.unpack(">I", data[8:12])[0]
-    if ihdr_len != 13 or data[12:16] != b"IHDR":
-        raise ValueError("PNG does not start with an IHDR chunk")
-    width, height = struct.unpack(">II", data[16:24])
-    if width <= 0 or height <= 0:
-        raise ValueError("PNG has invalid dimensions")
-    return width, height
-
-
-def _read_png(path_or_bytes: str | os.PathLike[str] | bytes) -> tuple[bytes, int, int]:
-    if isinstance(path_or_bytes, bytes):
-        data = path_or_bytes
-    else:
-        data = Path(path_or_bytes).read_bytes()
-    width, height = _parse_png_size(data)
-    return data, width, height
 
 
 def png_size(
     png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
 ) -> tuple[int, int]:                    # `(width_px, height_px)` read from the PNG IHDR header
     "Return `(width, height)` in pixels read directly from the PNG header."
-    _, width, height = _read_png(png)
-    return width, height
+    if not isinstance(png, bytes):
+        with open(png, 'rb') as f: png = f.read(24)
+    if not png.startswith(PNG_SIGNATURE): raise ValueError("input is not a PNG file")
+    if len(png) < 24: raise ValueError("PNG is too short")
+    size,kind,width,height = struct.unpack_from(">I4sII", png, 8)
+    if size!=13 or kind!=b"IHDR": raise ValueError("PNG does not start with an IHDR chunk")
+    if not width or not height: raise ValueError("PNG has invalid dimensions")
+    return width,height
 
 
-def _ioctl_winsize(fileno: int) -> tuple[int, int, int, int] | None:
-    if fcntl is None or termios is None:
-        return None
+def _tmux_cell_size():
+    if not os.environ.get("TMUX"): return
     try:
-        packed = fcntl.ioctl(fileno, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
-        rows, cols, xpixel, ypixel = struct.unpack("HHHH", packed)
-    except OSError:
-        return None
-    return rows, cols, xpixel, ypixel
+        cmd = ["tmux", "display-message", "-p", "#{client_cell_width} #{client_cell_height}"]
+        out = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        width,height = map(int, out.stdout.split())
+        if min(width, height)>0: return width,height
+    except (OSError, subprocess.CalledProcessError, ValueError): return None
 
 
-def _tmux_cell_size() -> tuple[int, int] | None:
-    if not os.environ.get("TMUX"):
-        return None
-    try:
-        proc = subprocess.run(
-            ["tmux", "display-message", "-p", "#{client_cell_width} #{client_cell_height}"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
-        return None
-    parts = proc.stdout.strip().split()
-    if len(parts) != 2:
-        return None
-    try:
-        width, height = (int(parts[0]), int(parts[1]))
-    except ValueError:
-        return None
-    if width <= 0 or height <= 0:
-        return None
-    return width, height
-
-
-def _geometry_from_fileno(
-    fileno: int,
-    *,
-    cell_width_px: int | None,
-    cell_height_px: int | None,
-) -> TerminalGeometry | None:
-    winsize = _ioctl_winsize(fileno)
-    if winsize is None:
-        return None
-    rows, cols, xpixel, ypixel = winsize
-    if cols <= 0 or rows <= 0:
-        return None
-    if cell_width_px is not None and cell_height_px is not None:
-        return TerminalGeometry(cols=cols, rows=rows, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
-    if xpixel > 0 and ypixel > 0:
-        return TerminalGeometry(
-            cols=cols,
-            rows=rows,
-            cell_width_px=max(1, xpixel // cols),
-            cell_height_px=max(1, ypixel // rows),
-        )
-    tmux_cell = _tmux_cell_size()
-    if tmux_cell is not None:
-        return TerminalGeometry(cols=cols, rows=rows, cell_width_px=tmux_cell[0], cell_height_px=tmux_cell[1])
-    return None
+def _geometry_from_fileno(fileno, manual):
+    if fcntl is None or termios is None: return
+    try: packed = fcntl.ioctl(fileno, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+    except OSError: return
+    rows,cols,xpixel,ypixel = struct.unpack("HHHH", packed)
+    if not cols or not rows: return
+    if manual: return TerminalGeometry(cols, rows, *manual)
+    if xpixel and ypixel:
+        return TerminalGeometry(cols, rows, max(1,xpixel//cols), max(1,ypixel//rows))
+    if size := _tmux_cell_size(): return TerminalGeometry(cols, rows, *size)
 
 
 def get_terminal_geometry(
@@ -296,25 +184,17 @@ def get_terminal_geometry(
     cell_height_px: int | None = None,# Manual character cell height in pixels
 ) -> TerminalGeometry:                # Detected terminal grid and pixel cell dimensions
     "Query `fileno` (falling back to `/dev/tty` and tmux) for terminal grid and cell dimensions."
-    geom = _geometry_from_fileno(fileno, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
-    if geom is not None:
-        return geom
+    manual = None if cell_width_px is None or cell_height_px is None else (cell_width_px, cell_height_px)
+    geom = _geometry_from_fileno(fileno, manual)
+    if geom is not None: return geom
     try:
         with open("/dev/tty", "rb", buffering=0) as tty:
-            geom = _geometry_from_fileno(tty.fileno(), cell_width_px=cell_width_px, cell_height_px=cell_height_px)
-    except OSError:
-        geom = None
-    if geom is not None:
-        return geom
-    size = shutil.get_terminal_size(fallback=(80, 24))
-    if cell_width_px is not None and cell_height_px is not None:
-        return TerminalGeometry(
-            cols=size.columns,
-            rows=size.lines,
-            cell_width_px=cell_width_px,
-            cell_height_px=cell_height_px,
-        )
-    raise RuntimeError("unable to determine terminal cell size; pass --cell-size, --cols, or --rows")
+            geom = _geometry_from_fileno(tty.fileno(), manual)
+    except OSError: pass
+    if geom is not None: return geom
+    if manual:
+        return TerminalGeometry(*shutil.get_terminal_size(fallback=(80, 24)), *manual)
+    raise RuntimeError("unable to determine terminal cell size; pass --cell-size or both --cols and --rows")
 
 
 def fit_grid(
@@ -343,40 +223,15 @@ def fit_grid(
     return min(cols, max_cols), min(rows, max_rows)  # float rounding can put a ceil one past the budget
 
 
-def _fit_cells(
-    image_width_px: int,
-    image_height_px: int,
-    geometry: TerminalGeometry,
-    *,
-    cols: int | None,
-    rows: int | None,
-    newline: bool,
-) -> tuple[int, int]:
-    if cols is not None and cols <= 0:
-        raise ValueError("cols must be positive")
-    if rows is not None and rows <= 0:
-        raise ValueError("rows must be positive")
-
-    cw = geometry.cell_width_px
-    ch = geometry.cell_height_px
-
-    if cols is not None and rows is not None:
-        return cols, rows
+def _fit_cells(width, height, geom, cols, rows, newline):
+    cw,ch = geom.cell_width_px,geom.cell_height_px
     if cols is not None:
-        rows = math.ceil((image_height_px * cols * cw) / (image_width_px * ch))
-        return max(1, cols), max(1, rows)
+        if cols <= 0: raise ValueError("cols must be positive")
+        return cols, max(1, math.ceil(height * cols * cw / (width * ch)))
     if rows is not None:
-        cols = math.ceil((image_width_px * rows * ch) / (image_height_px * cw))
-        return max(1, cols), max(1, rows)
-
-    return fit_grid(
-        image_width_px,
-        image_height_px,
-        max(1, geometry.cols),
-        max(1, geometry.rows - (1 if newline else 0)),
-        cell_width_px=cw,
-        cell_height_px=ch,
-    )
+        if rows <= 0: raise ValueError("rows must be positive")
+        return max(1, math.ceil(width * rows * ch / (height * cw))), rows
+    return fit_grid(width, height, max(1, geom.cols), max(1, geom.rows - int(newline)), cw, ch)
 
 
 def _tmux_passthrough_enabled() -> bool | None:
@@ -420,23 +275,16 @@ def _graphics_apc(control: str, payload: bytes, *, passthrough: str) -> bytes:
     return _wrap_tmux_passthrough(seq) if passthrough == "tmux" else seq
 
 
-def _iter_transmit_chunks(
-    png_data: bytes,
-    *,
-    cols: int,
-    rows: int,
-    image_id: int,
-    chunk_size: int,
-    passthrough: str,
-) -> list[bytes]:
+def _transmit(png_data, cols, rows, image_id, chunk_size, passthrough):
     encoded = base64.standard_b64encode(png_data)
-    chunks = [encoded[i : i + chunk_size] for i in range(0, len(encoded), chunk_size)] or [b""]
-    out: list[bytes] = []
-    for i, chunk in enumerate(chunks):
-        more = 1 if i < len(chunks) - 1 else 0
-        meta = f"a=T,f=100,q=2,U=1,i={image_id},c={cols},r={rows}," if i == 0 else ""
-        out.append(_graphics_apc(f"{meta}m={more}", chunk, passthrough=passthrough))
-    return out
+    header = f"a=T,f=100,q=2,U=1,i={image_id},c={cols},r={rows},"
+
+    def packet(i):
+        end = i + chunk_size
+        control = f"{header if i==0 else ''}m={int(end<len(encoded))}"
+        return _graphics_apc(control, encoded[i:end], passthrough=passthrough)
+
+    return b"".join(packet(i) for i in range(0, len(encoded), chunk_size))
 
 
 def _placeholder_grid(cols: int, rows: int, image_id: int) -> str:
@@ -444,17 +292,11 @@ def _placeholder_grid(cols: int, rows: int, image_id: int) -> str:
         raise ValueError(f"too many rows for kitty Unicode placeholders: {rows} > {len(DIACRITICS)}")
     if cols <= 0 or rows <= 0:
         raise ValueError("cols and rows must be positive")
-    r = (image_id >> 16) & 255
-    g = (image_id >> 8) & 255
-    b = image_id & 255
+    r,g,b = image_id.to_bytes(3, 'big')
     prefix = f"\x1b[38;2;{r};{g};{b}m"
     line_fill = PLACEHOLDER * max(0, cols - 1)
     lines = [PLACEHOLDER + DIACRITICS[row] + line_fill for row in range(rows)]
     return prefix + "\n".join(lines) + "\x1b[39m"
-
-
-
-
 
 
 KITTY_PROBE_ID = 4242
@@ -518,27 +360,16 @@ def normalize_image_id(
     image_id: int | None, # Desired 24-bit positive image ID, or `None` to generate a random ID
 ) -> int:                 # Validated non-zero 24-bit image ID
     "Validate `image_id` as a non-zero 24-bit integer, or generate a random valid ID when `None`."
-    if image_id is None:
-        return secrets.randbelow((1 << 24) - 1) + 1
-    image_id &= 0xFFFFFFFF
-    if image_id == 0:
-        raise ValueError("image_id must be non-zero")
-    if image_id >= (1 << 24):
-        raise ValueError("image_id must fit in 24 bits for this minimal renderer")
+    if image_id is None: return secrets.randbelow((1 << 24) - 1) + 1
+    image_id = index(image_id)
+    if not 0 < image_id < (1 << 24): raise ValueError("image_id must be a non-zero 24-bit integer")
     return image_id
 
 
 def _parse_cell_size(value: str) -> tuple[int, int]:
-    value = value.lower()
-    if "x" not in value:
-        raise argparse.ArgumentTypeError("cell size must be WIDTHxHEIGHT")
-    left, right = value.split("x", 1)
-    try:
-        width, height = int(left), int(right)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("cell size must be WIDTHxHEIGHT") from exc
-    if width <= 0 or height <= 0:
-        raise argparse.ArgumentTypeError("cell size must use positive integers")
+    try: width, height = map(int, value.lower().split("x"))
+    except ValueError as exc: raise argparse.ArgumentTypeError("cell size must be WIDTHxHEIGHT") from exc
+    if width <= 0 or height <= 0: raise argparse.ArgumentTypeError("cell size must use positive integers")
     return width, height
 
 
