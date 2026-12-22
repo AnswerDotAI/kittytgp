@@ -1,6 +1,6 @@
-import base64, pytest
+import base64, io, pytest
 
-from kittytgp import build_render_bytes, fit_grid, kitty_probe, kitty_supported, png_size, render_parts
+from kittytgp import build_render_bytes, fit_grid, kitty_probe, kitty_supported, png_size, render_parts, render_png
 from kittytgp.core import DIACRITICS, KITTY_PROBE_ID, PLACEHOLDER, _wrap_tmux_passthrough
 
 PNG_1X1 = base64.b64decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2pF6kAAAAASUVORK5CYII=")
@@ -23,6 +23,9 @@ def test_probe_and_render_png(tmp_path):
     assert rows == [PLACEHOLDER + DIACRITICS[r] + PLACEHOLDER*2 for r in range(2)]
     combined = build_render_bytes(PNG_1X1, cols=3, rows=2, image_id=0x123456, passthrough='none', newline=False)
     assert combined == transmit + placeholder.encode()
+    stream = io.BytesIO()
+    render_png(PNG_1X1, cols=3, cell_width_px=8, cell_height_px=16, image_id=0x123456, passthrough='none', newline=False, out=stream)
+    assert stream.getvalue() == combined
     wrapped = _wrap_tmux_passthrough(transmit)
     assert wrapped.startswith(b'\x1bPtmux;\x1b\x1b_G') and wrapped.endswith(b'\x1b\x1b\\\x1b\\')
     for invalid in (1 << 24, (1 << 32) + 1):
