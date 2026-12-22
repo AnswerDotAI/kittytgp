@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.5
+
+### Bug Fixes
+
+- Fix PNG sizing for output streams without a file descriptor ([#6](https://github.com/AnswerDotAI/kittytgp/pull/6)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.4
 
 ### Bug Fixes
