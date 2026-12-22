@@ -18,7 +18,7 @@ from operator import index
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, IO
 
 try:
     import fcntl
@@ -76,7 +76,7 @@ def build_render_bytes(
     cell_height_px: int | None = None,   # Manual terminal cell height in pixels
     chunk_size: int = DEFAULT_CHUNK_SIZE,# Base64 bytes per graphics transmit chunk
     newline: bool = True,                # Append a trailing newline after the placeholder grid?
-    out: BinaryIO | None = None,         # Binary stream whose fd is queried when `cols` or `rows` is omitted
+    out: IO | None = None,               # Stream queried for geometry when `cols` or `rows` is omitted
 ) -> bytes:                              # Complete kitty transmit + UTF-8 placeholder byte payload
     "Build the full byte payload (transmit escape sequences plus UTF-8 placeholder grid) for `png`."
     transmit,grid = _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, out, newline)
@@ -108,8 +108,7 @@ def _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_p
     image_id = normalize_image_id(image_id)
     passthrough = _resolve_passthrough(passthrough)
     if cols is None or rows is None:
-        fileno = target if isinstance(target, int) else (target or sys.stdout.buffer).fileno()
-        geom = get_terminal_geometry(fileno, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
+        geom = get_terminal_geometry(sys.stdout if target is None else target, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
         cols,rows = _fit_cells(width, height, geom, cols, rows, newline)
     grid = _placeholder_grid(cols, rows, image_id)
     return _transmit(data, cols, rows, image_id, chunk_size, passthrough), grid
@@ -168,7 +167,7 @@ def _tmux_cell_size():
 def _geometry_from_fileno(fileno, manual):
     if fcntl is None or termios is None: return
     try: packed = fcntl.ioctl(fileno, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
-    except OSError: return
+    except (OSError, TypeError): return
     rows,cols,xpixel,ypixel = struct.unpack("HHHH", packed)
     if not cols or not rows: return
     if manual: return TerminalGeometry(cols, rows, *manual)
@@ -178,7 +177,7 @@ def _geometry_from_fileno(fileno, manual):
 
 
 def get_terminal_geometry(
-    fileno: int,                      # TTY file descriptor to query via `TIOCGWINSZ`
+    fileno: int | IO,                 # TTY stream or file descriptor to query via `TIOCGWINSZ`
     *,
     cell_width_px: int | None = None, # Manual character cell width in pixels
     cell_height_px: int | None = None,# Manual character cell height in pixels
@@ -189,7 +188,7 @@ def get_terminal_geometry(
     if geom is not None: return geom
     try:
         with open("/dev/tty", "rb", buffering=0) as tty:
-            geom = _geometry_from_fileno(tty.fileno(), manual)
+            geom = _geometry_from_fileno(tty, manual)
     except OSError: pass
     if geom is not None: return geom
     if manual:
