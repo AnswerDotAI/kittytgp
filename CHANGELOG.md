@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.6
+
+### Bug Fixes
+
+- Reject invalid terminal cell dimensions before sizing a PNG ([#7](https://github.com/AnswerDotAI/kittytgp/pull/7)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.5
 
 ### Bug Fixes
