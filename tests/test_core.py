@@ -26,6 +26,7 @@ def test_probe_and_render_png(tmp_path):
     stream = io.BytesIO()
     render_png(PNG_1X1, cols=3, cell_width_px=8, cell_height_px=16, image_id=0x123456, passthrough='none', newline=False, out=stream)
     assert stream.getvalue() == combined
+    with pytest.raises(ValueError): render_png(PNG_1X1, cols=3, cell_width_px=8, cell_height_px=0, passthrough='none', out=stream)
     wrapped = _wrap_tmux_passthrough(transmit)
     assert wrapped.startswith(b'\x1bPtmux;\x1b\x1b_G') and wrapped.endswith(b'\x1b\x1b\\\x1b\\')
     for invalid in (1 << 24, (1 << 32) + 1):
