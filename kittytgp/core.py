@@ -57,11 +57,10 @@ def render_png(
     out: BinaryIO | None = None,         # Destination binary stream (defaults to `sys.stdout.buffer`)
 ) -> int:                                # 24-bit kitty image ID written to `out`
     "Render `png` to `out` (default `sys.stdout.buffer`) as kitty transmit escapes followed by Unicode placeholders."
-    image_id = normalize_image_id(image_id)
     stream = out or sys.stdout.buffer
-    payload = build_render_bytes(png, cols=cols, rows=rows, image_id=image_id, passthrough=passthrough,
-        cell_width_px=cell_width_px, cell_height_px=cell_height_px, chunk_size=chunk_size, newline=newline, out=stream)
-    stream.write(payload)
+    image_id,transmit,grid = _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, stream, newline)
+    stream.write(transmit)
+    stream.write(grid.encode())
     stream.flush()
     return image_id
 
@@ -79,8 +78,8 @@ def build_render_bytes(
     out: IO | None = None,               # Stream queried for geometry when `cols` or `rows` is omitted
 ) -> bytes:                              # Complete kitty transmit + UTF-8 placeholder byte payload
     "Build the full byte payload (transmit escape sequences plus UTF-8 placeholder grid) for `png`."
-    transmit,grid = _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, out, newline)
-    return transmit + (grid + ("\n" if newline else "")).encode()
+    _,transmit,grid = _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, out, newline)
+    return transmit + grid.encode()
 
 def render_parts(
     png: str | os.PathLike[str] | bytes, # Path to a PNG file or raw PNG bytes
@@ -98,11 +97,12 @@ def render_parts(
 
     Useful for apps that route control bytes and printable text separately. With explicit `cols` and `rows` no terminal is consulted, so this works fully headless (`fit_grid` computes `cols` and `rows` from a column budget).
     """
-    return _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, fileno)
+    return _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, fileno)[1:]
 
 
 def _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_px, chunk_size, target, newline=False):
     if chunk_size <= 0: raise ValueError("chunk_size must be positive")
+    if any(n is not None and n <= 0 for n in (cols, rows)): raise ValueError("cols and rows must be positive")
     data = png if isinstance(png, bytes) else Path(png).read_bytes()
     width,height = png_size(data)
     image_id = normalize_image_id(image_id)
@@ -110,8 +110,8 @@ def _render(png, cols, rows, image_id, passthrough, cell_width_px, cell_height_p
     if cols is None or rows is None:
         geom = get_terminal_geometry(sys.stdout if target is None else target, cell_width_px=cell_width_px, cell_height_px=cell_height_px)
         cols,rows = _fit_cells(width, height, geom, cols, rows, newline)
-    grid = _placeholder_grid(cols, rows, image_id)
-    return _transmit(data, cols, rows, image_id, chunk_size, passthrough), grid
+    grid = _placeholder_grid(cols, rows, image_id) + ("\n" if newline else "")
+    return image_id,_transmit(data, cols, rows, image_id, chunk_size, passthrough), grid
 
 
 """## Sizing and geometry
@@ -184,6 +184,7 @@ def get_terminal_geometry(
 ) -> TerminalGeometry:                # Detected terminal grid and pixel cell dimensions
     "Query `fileno` (falling back to `/dev/tty` and tmux) for terminal grid and cell dimensions."
     manual = None if cell_width_px is None or cell_height_px is None else (cell_width_px, cell_height_px)
+    if manual and min(manual) <= 0: raise ValueError("cell size must be positive")
     geom = _geometry_from_fileno(fileno, manual)
     if geom is not None: return geom
     try:
@@ -224,12 +225,8 @@ def fit_grid(
 
 def _fit_cells(width, height, geom, cols, rows, newline):
     cw,ch = geom.cell_width_px,geom.cell_height_px
-    if cols is not None:
-        if cols <= 0: raise ValueError("cols must be positive")
-        return cols, max(1, math.ceil(height * cols * cw / (width * ch)))
-    if rows is not None:
-        if rows <= 0: raise ValueError("rows must be positive")
-        return max(1, math.ceil(width * rows * ch / (height * cw))), rows
+    if cols is not None: return cols, max(1, math.ceil(height * cols * cw / (width * ch)))
+    if rows is not None: return max(1, math.ceil(width * rows * ch / (height * cw))), rows
     return fit_grid(width, height, max(1, geom.cols), max(1, geom.rows - int(newline)), cw, ch)
 
 
@@ -289,11 +286,9 @@ def _transmit(png_data, cols, rows, image_id, chunk_size, passthrough):
 def _placeholder_grid(cols: int, rows: int, image_id: int) -> str:
     if rows > len(DIACRITICS):
         raise ValueError(f"too many rows for kitty Unicode placeholders: {rows} > {len(DIACRITICS)}")
-    if cols <= 0 or rows <= 0:
-        raise ValueError("cols and rows must be positive")
     r,g,b = image_id.to_bytes(3, 'big')
     prefix = f"\x1b[38;2;{r};{g};{b}m"
-    line_fill = PLACEHOLDER * max(0, cols - 1)
+    line_fill = PLACEHOLDER * (cols - 1)
     lines = [PLACEHOLDER + DIACRITICS[row] + line_fill for row in range(rows)]
     return prefix + "\n".join(lines) + "\x1b[39m"
 
