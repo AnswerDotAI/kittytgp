@@ -213,14 +213,15 @@ def fit_grid(
     assert fit_grid(200, 100, max_cols=40) == (40, 10)
     ```
     """
-    if max_rows is None:
-        max_rows = len(DIACRITICS)
+    limit = len(DIACRITICS)
+    max_rows = limit if max_rows is None else min(max_rows, limit)
     if min(width_px, height_px, max_cols, max_rows, cell_width_px, cell_height_px) <= 0:
         raise ValueError("image size, budget and cell size must be positive")
-    scale = min(max_cols * cell_width_px / width_px, max_rows * cell_height_px / height_px, 1.0)
-    cols = math.ceil(width_px * scale / cell_width_px)
-    rows = math.ceil(height_px * scale / cell_height_px)
-    return min(cols, max_cols), min(rows, max_rows)  # float rounding can put a ceil one past the budget
+    # Compute each bound directly: rounding a scale factor first can add a cell on either axis.
+    w,h = width_px * cell_height_px, height_px * cell_width_px
+    cols = min(max_cols, width_px / cell_width_px, max_rows * w / h)
+    rows = min(max_rows, height_px / cell_height_px, max_cols * h / w)
+    return math.ceil(cols), math.ceil(rows)
 
 
 def _fit_cells(width, height, geom, cols, rows, newline):
