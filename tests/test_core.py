@@ -42,7 +42,8 @@ def test_probe_and_render_png(tmp_path):
 def test_fit_grid():
     assert fit_grid(10, 20, 40) == (10, 10)  # small image: one column per pixel, cells twice as tall
     assert fit_grid(400, 300, 40) == (40, 15)  # wide image: scaled to the column budget
-    assert fit_grid(25, 25, 7) == (7, 4)  # 25 * (7/25) rounds just above 7, and the budget still holds
+    assert fit_grid(25, 50, 7) == (7, 7)  # 25 * (7/25) rounds above 7 on both axes
+    assert fit_grid(1, 10_000, 40, max_rows=5000) == (1, len(DIACRITICS))
     assert fit_grid(100, 1000, 40, max_rows=10) == (2, 10)  # the row budget binds
     assert fit_grid(80, 160, 40, cell_width_px=8, cell_height_px=16) == (10, 10)  # real cells: true size
     assert fit_grid(1, 10_000, 40) == (1, len(DIACRITICS))  # the most rows placeholders can address
