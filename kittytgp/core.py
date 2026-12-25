@@ -368,46 +368,21 @@ def _parse_cell_size(value: str) -> tuple[int, int]:
     return width, height
 
 
-def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Render a PNG with kitty Unicode placeholders")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Render a PNG with kitty Unicode placeholders", argument_default=argparse.SUPPRESS)
     parser.add_argument("png", help="Path to a PNG file, or - to read PNG bytes from stdin")
     parser.add_argument("--cols", type=int, help="target width in terminal cells")
     parser.add_argument("--rows", type=int, help="target height in terminal cells")
     parser.add_argument("--cell-size", type=_parse_cell_size, help="manual terminal cell size in pixels, e.g. 10x20")
     parser.add_argument("--image-id", type=lambda s: int(s, 0), help="24-bit image id (decimal or 0x-prefixed hex)")
-    parser.add_argument(
-        "--passthrough",
-        choices=("auto", "none", "tmux"),
-        default="auto",
-        help="wrap kitty APC commands for tmux passthrough",
-    )
-    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, help="base64 bytes per graphics chunk")
-    parser.add_argument("--no-newline", action="store_true", help="do not print a trailing newline after the image")
-    return parser
+    parser.add_argument("--passthrough", choices=("auto", "none", "tmux"), help="wrap kitty APC commands for tmux passthrough")
+    parser.add_argument("--chunk-size", type=int, help="base64 bytes per graphics chunk")
+    parser.add_argument("--no-newline", dest="newline", action="store_false", help="do not print a trailing newline after the image")
 
-
-def _load_cli_png(arg: str) -> bytes | str:
-    return sys.stdin.buffer.read() if arg == "-" else arg
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_arg_parser()
-    args = parser.parse_args(argv)
-    cell_width_px = cell_height_px = None
-    if args.cell_size is not None:
-        cell_width_px, cell_height_px = args.cell_size
+    args = vars(parser.parse_args(argv))
+    if "cell_size" in args: args["cell_width_px"],args["cell_height_px"] = args.pop("cell_size")
     try:
-        render_png(
-            _load_cli_png(args.png),
-            cols=args.cols,
-            rows=args.rows,
-            image_id=args.image_id,
-            passthrough=args.passthrough,
-            cell_width_px=cell_width_px,
-            cell_height_px=cell_height_px,
-            chunk_size=args.chunk_size,
-            newline=not args.no_newline,
-        )
-    except Exception as exc:
-        parser.exit(1, f"kittytgp: {exc}\n")
+        if args["png"] == "-": args["png"] = sys.stdin.buffer.read()
+        render_png(**args)
+    except Exception as exc: parser.exit(1, f"kittytgp: {exc}\n")
     return 0
